@@ -10,11 +10,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::sync::RwLock;
+use tokio::sync::watch;
 use rust_forward::*;
 
 type H3SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
-type SharedH3Client = Arc<RwLock<Option<H3SendRequest>>>;
+
+/// The live H3 connection slot.
+///
+/// A `watch` channel rather than `RwLock<Option<_>>`, because a SOCKS handler
+/// that arrives while the supervisor is reconnecting must *wait* for the next
+/// connection instead of being refused. With the lock, a handler saw `None`,
+/// answered SOCKS 0x01 immediately, and the browser had to restart the whole
+/// page load — measured as a ~4s hole (3s fixed sleep + 1s handshake) in which
+/// every one of ~40 arriving connections was rejected.
+type SharedH3Client = Arc<watch::Sender<Option<H3SendRequest>>>;
+
+/// How long a SOCKS handler will wait for a connection to (re)appear before
+/// giving up and answering 0x01. Long enough to cover one handshake, short
+/// enough that the browser's own retry is still useful.
+const CONNECT_WAIT_SECS: u64 = 5;
 
 #[derive(Parser, Debug)]
 #[command(name = "bridge", about = "SOCKS5 → H3 bridge for PC")]
@@ -52,6 +66,27 @@ fn resolve_connect(cli: Option<&str>) -> String {
     cli.map(|s| s.to_string())
         .or_else(|| std::env::var("RUST_FORWARD_CONNECT").ok())
         .unwrap_or_default()
+}
+
+/// Read an integer-seconds knob from the environment, falling back to `default`.
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Delay before the next handshake attempt after `streak` consecutive
+/// failures. Backs off to a 3s ceiling so a genuinely down server is not
+/// hammered, while a single failure still retries almost immediately.
+fn backoff_delay(streak: u32) -> Duration {
+    match streak {
+        0 | 1 => Duration::from_millis(200),
+        2 => Duration::from_millis(500),
+        3 => Duration::from_millis(1000),
+        4 => Duration::from_millis(2000),
+        _ => Duration::from_secs(3),
+    }
 }
 
 /// Parse a DoH endpoint URL into (host, port, path).
@@ -364,7 +399,8 @@ async fn main() {
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse::<SocketAddr>().unwrap())
         .expect("failed to create QUIC endpoint");
 
-    let shared: SharedH3Client = Arc::new(RwLock::new(None));
+    let (shared_tx, _shared_rx) = watch::channel(None);
+    let shared: SharedH3Client = Arc::new(shared_tx);
 
     // Background H3 connection manager
     {
@@ -372,6 +408,11 @@ async fn main() {
         let server_name = args.server_name.clone();
         let ech_mode = ech_mode.clone();
         tokio::spawn(async move {
+            // Reconnect pacing. A close is usually a dead path, not a dead
+            // server, so the first retry is immediate; only consecutive
+            // handshake failures back off. The old code always slept 3s, which
+            // turned every reconnect into a 4s outage.
+            let mut fail_streak: u32 = 0;
             loop {
                 let tls_config = if let Some(ref mode) = ech_mode {
                     let provider = Arc::new(
@@ -406,10 +447,25 @@ async fn main() {
                     quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap(),
                 ));
                 let mut transport = quinn::TransportConfig::default();
+                // Idle timeout is the *backstop*, not the primary liveness
+                // check — and its expiry is anchored on the last packet
+                // RECEIVED, not sent. quinn only lets a send reset the timer
+                // when a packet arrived since the previous ack-eliciting send
+                // (`permit_idle_reset`), so with the old 60s value a dead
+                // downlink survived ~70s: last rx at 13:50:56, one keepalive
+                // re-armed the timer at 13:51:06, close fired at 13:52:05.
+                // The real detector is the ACK-liveness check in the telemetry
+                // task below; this value only has to be a sane ceiling.
+                let idle_secs = env_secs("RF_IDLE_SECS", 20);
                 transport.max_idle_timeout(Some(
-                    quinn::IdleTimeout::try_from(std::time::Duration::from_secs(60)).unwrap(),
+                    quinn::IdleTimeout::try_from(std::time::Duration::from_secs(idle_secs)).unwrap(),
                 ));
-                transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+                // Keepalive doubles as the liveness probe: every PING is
+                // ack-eliciting, so a healthy idle connection still shows rx
+                // growth. 10s was too sparse to keep an idle UDP flow warm on
+                // paths that age flows out in ~30s.
+                let ka_secs = env_secs("RF_KEEPALIVE_SECS", 3);
+                transport.keep_alive_interval(Some(std::time::Duration::from_secs(ka_secs)));
 
                 // Congestion control.
                 //
@@ -497,38 +553,67 @@ async fn main() {
                         Ok(Ok(c)) => c,
                         Ok(Err(e)) => {
                             warn!("QUIC handshake failed: {}", e);
-                            *shared.write().await = None;
-                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            shared.send_replace(None);
+                            fail_streak = fail_streak.saturating_add(1);
+                            tokio::time::sleep(backoff_delay(fail_streak)).await;
                             continue;
                         }
                         Err(_) => {
                             warn!("QUIC handshake timed out after 10s");
-                            *shared.write().await = None;
-                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            shared.send_replace(None);
+                            fail_streak = fail_streak.saturating_add(1);
+                            tokio::time::sleep(backoff_delay(fail_streak)).await;
                             continue;
                         }
                     },
                     Err(e) => {
                         warn!("QUIC connect failed: {}", e);
-                        *shared.write().await = None;
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        shared.send_replace(None);
+                        fail_streak = fail_streak.saturating_add(1);
+                        tokio::time::sleep(backoff_delay(fail_streak)).await;
                         continue;
                     }
                 };
+                fail_streak = 0;
 
 
-                // QUIC telemetry. Without it, a slow tunnel is indistinguishable
-                // between "cwnd collapsed after loss", "the path RTT is not what
-                // we think", and "CF edge is queueing our streams". The bridge
+                // QUIC telemetry + ACK liveness detection.
+                //
+                // Without telemetry a slow tunnel is indistinguishable between
+                // "cwnd collapsed after loss", "the path RTT is not what we
+                // think", and "CF edge is queueing our streams". The bridge
                 // cannot see inside the edge, but it can see its own window,
-                // loss count and packet rate, which is enough to tell those apart.
+                // loss count and packet rate, which is enough to tell those
+                // apart.
+                //
+                // Liveness is the more important half, and the reason this
+                // task exists rather than just logging. `udp_rx` freezing while
+                // `sent` keeps climbing is the exact signature of a flow whose
+                // downlink is gone: quinn retransmits (PTO backoff), nothing
+                // ever comes back, `lost` stays 0 and cwnd stays at its initial
+                // window. Observed 2026-12-07: rx froze at 7704B six seconds
+                // after the handshake and stayed frozen for 70s while 20
+                // browser connections piled onto the dead flow. quinn's idle
+                // timeout eventually fired, but that timer is anchored on the
+                // last packet *received*, so the tunnel was unusable for more
+                // than a minute first.
+                //
+                // So: if we transmitted in a sample window and received zero
+                // bytes, count it. After `limit` consecutive such windows the
+                // flow is dead — close it and let the supervisor reconnect.
                 {
                     let c = conn.clone();
                     tokio::spawn(async move {
-                        let mut iv = tokio::time::interval(Duration::from_secs(2));
+                        let mut iv = tokio::time::interval(Duration::from_secs(1));
                         let mut prev_sent = 0u64;
-                        let mut prev_lost = 0u64;
                         let mut prev_rx = 0u64;
+                        let mut log_sent = 0u64;
+                        let mut log_lost = 0u64;
+                        let mut log_rx = 0u64;
+                        let mut stall_secs = 0u64;
+                        let mut ticks = 0u64;
+                        // RF_LIVENESS_SECS=0 disables the check entirely.
+                        let base = env_secs("RF_LIVENESS_SECS", 3);
                         loop {
                             iv.tick().await;
                             if c.close_reason().is_some() {
@@ -544,33 +629,70 @@ async fn main() {
                             // udp_rx answers it: flat rx while forward has
                             // already answered means the loss is on their side.
                             let rx = st.udp_rx.bytes;
-                            info!(
-                                "[quic] rtt={}ms min_rtt={}ms cwnd={}KB mtu={} sent={}(+{}) lost={}(+{}) rx={}(+{}) cong={} holes={}",
-                                p.rtt.as_millis(),
-                                p.min_rtt.as_millis(),
-                                p.cwnd / 1024,
-                                p.current_mtu,
-                                sent,
-                                sent.saturating_sub(prev_sent),
-                                lost,
-                                lost.saturating_sub(prev_lost),
-                                rx,
-                                rx.saturating_sub(prev_rx),
-                                p.congestion_events,
-                                p.black_holes_detected,
-                            );
+
+                            // Liveness: only suspicious when we are still
+                            // transmitting. Scale the threshold with the
+                            // measured RTT so a deeply queued but alive path is
+                            // not mistaken for a dead one (min 3s, max 10s).
+                            let limit = if base == 0 {
+                                u64::MAX
+                            } else {
+                                let by_rtt = (p.rtt.as_millis() as u64 + 499) / 500;
+                                base.max(by_rtt).min(base.max(10))
+                            };
+                            if rx == prev_rx && sent > prev_sent {
+                                stall_secs += 1;
+                                if stall_secs >= limit {
+                                    warn!(
+                                        "[quic] no ACK for {}s (rx frozen at {}B, sent={}, lost={}): \
+                                         flow is dead, closing to force reconnect",
+                                        stall_secs, rx, sent, lost
+                                    );
+                                    c.close(0u32.into(), b"no-ack");
+                                    break;
+                                }
+                            } else if rx > prev_rx {
+                                if stall_secs >= 2 {
+                                    info!("[quic] downlink recovered after {}s of silence", stall_secs);
+                                }
+                                stall_secs = 0;
+                            }
                             prev_rx = rx;
                             prev_sent = sent;
-                            prev_lost = lost;
+
+                            // Log at half rate: liveness needs 1s resolution,
+                            // the human reading the log does not.
+                            ticks += 1;
+                            if ticks % 2 == 0 {
+                                info!(
+                                    "[quic] rtt={}ms min_rtt={}ms cwnd={}KB mtu={} sent={}(+{}) lost={}(+{}) rx={}(+{}) cong={} holes={}",
+                                    p.rtt.as_millis(),
+                                    p.min_rtt.as_millis(),
+                                    p.cwnd / 1024,
+                                    p.current_mtu,
+                                    sent,
+                                    sent.saturating_sub(log_sent),
+                                    lost,
+                                    lost.saturating_sub(log_lost),
+                                    rx,
+                                    rx.saturating_sub(log_rx),
+                                    p.congestion_events,
+                                    p.black_holes_detected,
+                                );
+                                log_rx = rx;
+                                log_sent = sent;
+                                log_lost = lost;
+                            }
                         }
                     });
                 }
 
+                let conn_handle = conn.clone();
                 let quinn_conn = h3_quinn::Connection::new(conn);
                 match h3::client::new(quinn_conn).await {
                     Ok((mut driver, send_request)) => {
                         info!("H3 connected");
-                        *shared.write().await = Some(send_request);
+                        shared.send_replace(Some(send_request));
 
                         // Drive the connection until closed.
                         //
@@ -593,10 +715,10 @@ async fn main() {
                         // next to the seconds it saves.
                         let mut tick = tokio::time::interval(Duration::from_millis(2));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        let _ = std::future::poll_fn(|cx| loop {
+                        let close_res = std::future::poll_fn(|cx| loop {
                             match driver.poll_close(cx) {
-                                std::task::Poll::Ready(_) => {
-                                    return std::task::Poll::Ready(());
+                                std::task::Poll::Ready(r) => {
+                                    return std::task::Poll::Ready(r);
                                 }
                                 std::task::Poll::Pending => {}
                             }
@@ -608,15 +730,28 @@ async fn main() {
                             }
                         })
                         .await;
-                        info!("H3 connection closed");
+                        // Never discard the reason again. Without it "the tunnel
+                        // died" cannot be told apart from "the path blackholed
+                        // us", "we closed it ourselves after a liveness
+                        // failure", and "the server rejected us".
+                        warn!(
+                            "H3 connection closed: h3={:?} quic={:?}",
+                            close_res,
+                            conn_handle.close_reason()
+                        );
                     }
                     Err(e) => {
                         warn!("H3 handshake failed: {}", e);
                     }
                 }
 
-                *shared.write().await = None;
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                shared.send_replace(None);
+                // A close is almost always a dead path, not a dead server, so
+                // reconnect at once; only consecutive handshake failures back
+                // off (see `backoff_delay`). The old unconditional 3s sleep made
+                // every reconnect a 4s outage in which arriving SOCKS
+                // connections were refused outright.
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         });
     }
@@ -744,6 +879,51 @@ fn mark_err(slot: &Mutex<Option<String>>, msg: String) {
     }
 }
 
+/// Wait for a live H3 connection, for at most [`CONNECT_WAIT_SECS`].
+///
+/// Handlers must *wait* through a reconnect rather than be refused. During a
+/// reconnect the browser has already committed to this SOCKS connection; a
+/// 0x01 reply makes it discard the whole page load and start over, which is
+/// exactly the failure that turned a 1s reconnect into a 30s white screen.
+async fn acquire_h3(shared: &SharedH3Client, addr: SocketAddr) -> Option<H3SendRequest> {
+    let mut rx = shared.subscribe();
+    let current: Option<H3SendRequest> = (*rx.borrow_and_update()).clone();
+    if let Some(sr) = current {
+        return Some(sr);
+    }
+    warn!(
+        "[{}] H3 not connected, waiting up to {}s for reconnect",
+        addr, CONNECT_WAIT_SECS
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(CONNECT_WAIT_SECS);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(left, rx.changed()).await {
+            Ok(Ok(())) => {
+                let next: Option<H3SendRequest> = (*rx.borrow_and_update()).clone();
+                if let Some(sr) = next {
+                    info!("[{}] H3 reconnected, resuming", addr);
+                    return Some(sr);
+                }
+            }
+            // Sender dropped, or the wait expired.
+            Ok(Err(_)) | Err(_) => return None,
+        }
+    }
+}
+
+/// True for the proxy auto-discovery probes browsers emit (`wpad:80`,
+/// `wpad.local:80`). These are not real destinations — relaying them burns a
+/// tunnel round-trip and comes back `504 Gateway Timeout` every time.
+fn target_is_wpad(target: &str) -> bool {
+    let host = target.rsplit_once(':').map(|(h, _)| h).unwrap_or(target);
+    let host = host.trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("wpad") || host.to_ascii_lowercase().starts_with("wpad.")
+}
+
 async fn handle_socks5(
     mut tcp: tokio::net::TcpStream,
     addr: SocketAddr,
@@ -830,10 +1010,24 @@ async fn handle_socks5(
 
     info!("[{}] target={}", addr, target);
 
-    let mut send_request = match shared.read().await.as_ref() {
-        Some(sr) => sr.clone(),
+    // WPAD auto-discovery probes are never real destinations. Refusing them
+    // locally saves a tunnel round-trip each and keeps the forward-side session
+    // table (and the log) free of 504s.
+    if target_is_wpad(&target) {
+        info!("[{}] wpad probe refused locally", addr);
+        let _ = tcp
+            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Ok(());
+    }
+
+    let mut send_request = match acquire_h3(shared, addr).await {
+        Some(sr) => sr,
         None => {
-            warn!("[{}] H3 not connected", addr);
+            warn!(
+                "[{}] no H3 connection after {}s, giving up",
+                addr, CONNECT_WAIT_SECS
+            );
             // Reply "general failure" instead of dropping the socket, so the
             // client fails fast and retries rather than hanging.
             let _ = tcp
@@ -1119,6 +1313,17 @@ async fn handle_socks5(
     }
 
     // ===== Teardown =====
+    // Drain in-flight /data BEFORE /close. `/close` removes the session on the
+    // forward side, so any /data arriving after it is answered 404 and its
+    // bytes are dropped — that is the `session end: reason=/data seq=N status=404`
+    // storm in the logs, and it silently truncated the tail of the request body
+    // (the last write of a POST is exactly what gets lost). Bounded, so a wedged
+    // forward cannot stall teardown.
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+
     // Explicit /tunnel/close. Without it forward only notices the client is
     // gone via its 30s idle timeout, keeping an H2 stream and a target socket
     // alive the whole time (observed sessions lasting up to 167s), and Chrome
