@@ -89,6 +89,52 @@ fn backoff_delay(streak: u32) -> Duration {
     }
 }
 
+/// A GREASE ECH config: imitates an ECH client without actually encrypting the
+/// ClientHello.
+///
+/// The distinction matters. A *stale real* config is answered with an ECH
+/// reject carrying retry configs, which rustls turns into a fatal handshake
+/// error — so the tunnel fails every connection. GREASE cannot be "stale": the
+/// server ignores it and the handshake completes normally. It hides no SNI,
+/// but it always connects.
+fn grease_mode() -> EchMode {
+    let (pub_key, _) = hpke::DH_KEM_X25519_HKDF_SHA256_AES_128
+        .generate_key_pair()
+        .expect("HPKE key generation for GREASE");
+    EchMode::from(EchGreaseConfig::new(
+        hpke::DH_KEM_X25519_HKDF_SHA256_AES_128,
+        pub_key,
+    ))
+}
+
+/// Did this handshake failure come from the server rejecting our ECH offer?
+///
+/// quinn flattens the rustls error into a `TransportError` string, so the typed
+/// `PeerIncompatible::ServerRejectedEncryptedClientHello(retry_configs)` never
+/// reaches us. rustls does not export `EchConfigPayload` either, so the retry
+/// configs the server hands back cannot be used directly. Matching the string
+/// is the only signal available: TLS alert 121 is
+/// `encrypted_client_hello_required`, and rustls appends the variant name.
+fn is_ech_rejection(e: &quinn::ConnectionError) -> bool {
+    let s = e.to_string();
+    s.contains("ServerRejectedEncryptedClientHello") || s.contains("encrypted_client_hello_required")
+}
+
+/// Delay before the next ECH config refresh after `attempt` consecutive
+/// rejections. The first attempt is immediate (the config is simply stale and
+/// one fresh fetch usually fixes it); repeated rejections mean the resolvers
+/// are still serving an old answer, so back off to a 60s cadence.
+fn ech_refresh_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::ZERO,
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(5),
+        4 => Duration::from_secs(15),
+        5 => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
+
 /// Parse a DoH endpoint URL into (host, port, path).
 fn parse_doh_endpoint(url: &str) -> Option<(String, u16, String)> {
     let rest = url.strip_prefix("https://")?;
@@ -219,15 +265,22 @@ async fn query_one_endpoint(url: &str, qname: &str, timeout: Duration) -> DoHAns
 /// Fetch ECH config for the target domain via DNS-over-HTTPS.
 ///
 /// Priority-queue strategy (race, promote winner to head):
-/// 1. Fast path: query only the head endpoint (single upstream, no
-///    conflicting responses across DoH servers).
+/// 1. Fast path: query only one upstream (single source, no conflicting
+///    responses across DoH servers).
 /// 2. On head failure: race all endpoints (Happy Eyeballs); first success
 ///    becomes the new head.
+///
+/// `refresh` is set when re-fetching after the server rejected our ECH offer.
+/// In that case the *head* is the prime suspect — it is the resolver whose
+/// (possibly cached) answer we just offered — so it is demoted to the back of
+/// the queue before the query, and an authoritative "no ECH" is not treated as
+/// final.
 async fn fetch_ech_config_doh(
     hostname: &str,
     port: u16,
     defaults: &[String],
     timeout: Duration,
+    refresh: bool,
 ) -> Option<EchMode> {
     // RFC 9460 §9.1: non-standard port uses _port._https.hostname
     let qname = if port == 443 {
@@ -238,8 +291,18 @@ async fn fetch_ech_config_doh(
 
     // Snapshot the queue (head = fastest). Block scope releases the
     // MutexGuard before any await, avoiding holding the lock across awaits.
+    //
+    // When refreshing after a rejection, demote the current head first: a stale
+    // cached answer from that resolver is exactly why we are here, so asking it
+    // again tends to return the same stale config. Rotating the head makes
+    // successive refresh attempts walk through the endpoint list instead of
+    // re-asking the same resolver forever.
     let endpoints: Vec<String> = {
-        let queue = doh_priority(defaults);
+        let mut queue = doh_priority(defaults);
+        if refresh && queue.len() > 1 {
+            let head = queue.remove(0);
+            queue.push(head);
+        }
         queue.clone()
     };
     if endpoints.is_empty() {
@@ -255,23 +318,31 @@ async fn fetch_ech_config_doh(
     );
     info!("DoH query: {} HTTPS", qname);
 
-    // Fast path: query only the head (single upstream).
+    // Fast path: query a single upstream.
     match query_one_endpoint(&endpoints[0], &qname, timeout).await {
         DoHAnswer::Ech(m) => {
-            info!("DoH: served by priority head {}", endpoints[0]);
+            info!("DoH: served by {}", endpoints[0]);
             return Some(m);
         }
         DoHAnswer::NoEch => {
-            // Authoritative negative: definitive, no endpoint switch.
+            if !refresh {
+                // Authoritative negative: definitive, no endpoint switch.
+                warn!(
+                    "DoH: {} authoritative negative response",
+                    endpoints[0]
+                );
+                return None;
+            }
+            // While refreshing, keep looking: another resolver may still serve
+            // a config even if this one says there is none.
             warn!(
-                "DoH: priority head {} authoritative negative response",
+                "DoH: {} reports no ECH during refresh, racing the rest",
                 endpoints[0]
             );
-            return None;
         }
         DoHAnswer::Failed => {
             warn!(
-                "DoH: priority head {} failed, racing all endpoints",
+                "DoH: {} failed, racing all endpoints",
                 endpoints[0]
             );
         }
@@ -349,6 +420,23 @@ async fn main() {
         .next()
         .unwrap_or_else(|| panic!("no IPv4 address found for {}", connect_str));
 
+    // DoH endpoints + timeout. Kept outside the ECH block because the
+    // supervisor needs them to re-fetch the ECH config at runtime: Cloudflare
+    // rotates ECH keys, and a bridge that only fetches once at startup will
+    // eventually offer a stale config and be rejected on every handshake.
+    let doh_endpoints: Vec<String> = match args.doh {
+        Some(ref e) => e.clone(),
+        None => vec![
+            // DoH multiple endpoint（Happy Eyeballs）
+            // self define endpoint --doh https://host:port/path(comma-separated)
+            "https://odvr.nic.cz/dns-query".to_string(),
+            "https://dns.hetzner.com/dns-query".to_string(),
+            "https://dns.digitale-gesellschaft.ch/dns-query".to_string(),
+            "https://dns.aa.net.uk/dns-query".to_string(),
+        ],
+    };
+    let doh_timeout = Duration::from_secs(args.doh_timeout);
+
     // Compute ECH mode (after address parsing so connect_host/connect_port are available)
     let ech_mode: Option<EchMode> = if let Some(ref cfg_path) = args.ech_config {
         // Manual file override
@@ -362,33 +450,17 @@ async fn main() {
         Some(EchMode::from(config))
     } else if args.ech {
         // Auto-fetch via DoH: try multiple endpoints, first reachable wins.
-        let endpoints: Vec<String> = match args.doh {
-            Some(ref e) => e.clone(),
-            None => vec![
-                // DoH multiple endpoint（Happy Eyeballs）
-                // self define endpoint --doh https://host:port/path(comma-separated)
-                "https://odvr.nic.cz/dns-query".to_string(),
-                "https://dns.hetzner.com/dns-query".to_string(),
-                "https://dns.digitale-gesellschaft.ch/dns-query".to_string(),
-                "https://dns.aa.net.uk/dns-query".to_string(),
-            ],
-        };
-        let timeout = Duration::from_secs(args.doh_timeout);
-        match fetch_ech_config_doh(connect_host, connect_port, &endpoints, timeout).await {
+        match fetch_ech_config_doh(connect_host, connect_port, &doh_endpoints, doh_timeout, false).await {
             Some(mode) => {
                 info!("ECH enabled (DoH auto-fetch)");
                 Some(mode)
             }
             None => {
+                // Nothing to offer. GREASE at least keeps the ClientHello
+                // shaped like an ECH client; a real config is fetched again on
+                // the next reconnect attempt.
                 warn!("ECH DoH fetch failed, falling back to GREASE");
-                let (pub_key, _) = hpke::DH_KEM_X25519_HKDF_SHA256_AES_128
-                    .generate_key_pair()
-                    .expect("HPKE key generation for GREASE");
-                let grease = EchGreaseConfig::new(
-                    hpke::DH_KEM_X25519_HKDF_SHA256_AES_128,
-                    pub_key,
-                );
-                Some(EchMode::from(grease))
+                Some(grease_mode())
             }
         }
     } else {
@@ -406,13 +478,23 @@ async fn main() {
     {
         let shared = shared.clone();
         let server_name = args.server_name.clone();
-        let ech_mode = ech_mode.clone();
+        let ech_host = connect_host.to_string();
+        let doh_endpoints = doh_endpoints.clone();
         tokio::spawn(async move {
             // Reconnect pacing. A close is usually a dead path, not a dead
             // server, so the first retry is immediate; only consecutive
             // handshake failures back off. The old code always slept 3s, which
             // turned every reconnect into a 4s outage.
             let mut fail_streak: u32 = 0;
+
+            // ECH state. The config is a snapshot of a rotating key set, so it
+            // goes stale while the bridge is running — typically after a few
+            // hours. `ech_refreshes` counts consecutive rejections so repeated
+            // refreshes back off instead of hammering DoH; it resets as soon as
+            // a handshake succeeds.
+            let mut ech_mode = ech_mode;
+            let mut ech_refreshes: u32 = 0;
+
             loop {
                 let tls_config = if let Some(ref mode) = ech_mode {
                     let provider = Arc::new(
@@ -554,6 +636,47 @@ async fn main() {
                         Ok(Err(e)) => {
                             warn!("QUIC handshake failed: {}", e);
                             shared.send_replace(None);
+
+                            // ECH rejected: the config we offered has rotated.
+                            // Retrying with the same config can never work, so
+                            // without this branch the bridge fails every
+                            // handshake until it is restarted. Re-fetch and
+                            // retry on ECH — never silently downgrade to
+                            // GREASE, which would expose the SNI.
+                            if is_ech_rejection(&e) && ech_mode.is_some() {
+                                ech_refreshes = ech_refreshes.saturating_add(1);
+                                let delay = ech_refresh_delay(ech_refreshes);
+                                warn!(
+                                    "ECH: server rejected our config (key rotated?); \
+                                     re-fetching via DoH (attempt {})",
+                                    ech_refreshes
+                                );
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                match fetch_ech_config_doh(
+                                    &ech_host,
+                                    connect_port,
+                                    &doh_endpoints,
+                                    doh_timeout,
+                                    true,
+                                )
+                                .await
+                                {
+                                    Some(mode) => {
+                                        info!("ECH: config refreshed, retrying handshake");
+                                        ech_mode = Some(mode);
+                                    }
+                                    None => {
+                                        warn!(
+                                            "ECH: no endpoint returned a config; \
+                                             keeping the current one and retrying"
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+
                             fail_streak = fail_streak.saturating_add(1);
                             tokio::time::sleep(backoff_delay(fail_streak)).await;
                             continue;
@@ -575,6 +698,9 @@ async fn main() {
                     }
                 };
                 fail_streak = 0;
+                // The config we are offering works again; drop the rejection
+                // counter so a future rotation refreshes immediately.
+                ech_refreshes = 0;
 
 
                 // QUIC telemetry + ACK liveness detection.
